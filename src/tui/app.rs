@@ -91,6 +91,8 @@ pub struct App {
     pub tool_call_result: Option<CallToolResult>,
     /// When Some, a tool call is in flight; poll this to receive the result without blocking the TUI loop.
     pub tool_call_pending_rx: Option<mpsc::Receiver<(String, Result<CallToolResult>)>>,
+    /// Name of the tool currently being called (shown in waiting panel).
+    pub pending_tool_name: Option<String>,
     pub input_field_index: usize,
     pub input_fields: Vec<InputField>,
     pub tool_input_scroll: usize,
@@ -146,6 +148,7 @@ impl App {
             tool_call_inputs: HashMap::new(),
             tool_call_result: None,
             tool_call_pending_rx: None,
+            pending_tool_name: None,
             input_field_index: 0,
             input_fields: Vec::new(),
             tool_input_scroll: 0,
@@ -589,6 +592,7 @@ impl App {
 
         // Run the tool call in a spawned task so the TUI loop can keep polling for elicitation.
         let tool_name = tool.name.clone();
+        self.pending_tool_name = Some(tool_name.clone());
         let arguments_opt = if arguments.is_empty() {
             None
         } else {
@@ -615,6 +619,7 @@ impl App {
     /// Apply a tool call result received from the pending channel (called from the TUI loop).
     pub fn apply_pending_tool_result(&mut self, tool_name: String, result: Result<CallToolResult>) {
         self.tool_call_pending_rx = None;
+        self.pending_tool_name = None;
         match result {
             Ok(res) => {
                 self.tool_call_result = Some(res.clone());
@@ -630,6 +635,7 @@ impl App {
 
     pub fn cancel_tool_call(&mut self) {
         self.tool_call_pending_rx = None; // drop receiver; in-flight call result will be ignored
+        self.pending_tool_name = None;
         self.tool_call_input_mode = false;
         self.tool_call_inputs.clear();
         self.input_fields.clear();
@@ -796,8 +802,6 @@ impl App {
         self.input_field_index = 0;
         self.tool_input_scroll = 0;
         self.elicitation_input_mode = true;
-        self.tool_call_input_mode = false;
-        self.tool_call_inputs.clear();
         Ok(())
     }
 

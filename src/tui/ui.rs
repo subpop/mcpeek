@@ -6,6 +6,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
     Frame,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn render_ui(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
@@ -27,8 +28,12 @@ pub fn render_ui(f: &mut Frame, app: &App) {
 
     render_help(f, app, chunks[2]);
 
-    // Render tool call input form as overlay
-    if app.tool_call_input_mode {
+    // Render tool call waiting panel (spinner) when a call is in flight
+    if app.tool_call_pending_rx.is_some() {
+        render_tool_call_waiting(f, app);
+    }
+    // Render tool call input form as overlay when not waiting
+    else if app.tool_call_input_mode {
         render_tool_input_form(f, app);
     }
 
@@ -440,36 +445,39 @@ fn render_debug_logs(f: &mut Frame, app: &App, area: Rect) {
 fn render_help(f: &mut Frame, app: &App, area: Rect) {
     let help_text = match (
         app.tool_call_input_mode,
+        app.tool_call_pending_rx.is_some(),
         app.prompt_input_mode,
         app.elicitation_input_mode,
         &app.detail_view,
         app.current_tab,
     ) {
-        (_, _, true, _, _) =>
+        (_, _, _, true, _, _) =>
             "TAB/Shift+TAB: Navigate Fields | ↑/↓: Scroll | Type: Enter Value | ENTER: Submit | ESC: Cancel | D: Decline",
-        (true, _, _, _, _) =>
+        (true, true, _, _, _, _) =>
+            "Waiting for tool response… ESC: Cancel",
+        (true, _, _, _, _, _) =>
             "TAB/Shift+TAB: Navigate Fields | ↑/↓: Scroll | Type: Enter Value | ENTER: Execute | ESC: Cancel",
-        (_, true, _, _, _) =>
+        (_, _, true, _, _, _) =>
             "TAB/Shift+TAB: Navigate Fields | ↑/↓: Scroll | Type: Enter Value | ENTER: Get Prompt | ESC: Cancel",
-        (_, _, _, Some(_), Tab::Tools) =>
+        (_, _, _, _, Some(_), Tab::Tools) =>
             "↑/↓: Scroll | C: Call Tool | ESC: Close | Q: Quit",
-        (_, _, _, Some(_), Tab::Prompts) =>
+        (_, _, _, _, Some(_), Tab::Prompts) =>
             "↑/↓: Scroll | C: Get Prompt | ESC: Close | Q: Quit",
-        (_, _, _, Some(_), Tab::Resources) =>
+        (_, _, _, _, Some(_), Tab::Resources) =>
             "↑/↓: Scroll | C: Read Resource | ESC: Close | Q: Quit",
-        (_, _, _, Some(_), _) =>
+        (_, _, _, _, Some(_), _) =>
             "↑/↓: Scroll | ESC: Close | Q: Quit",
-        (_, _, _, None, Tab::ServerLogs) =>
+        (_, _, _, _, None, Tab::ServerLogs) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Scroll | E: Jump to End | S: Save Logs | R: Refresh | Q: Quit",
-        (_, _, _, None, Tab::DebugLogs) =>
+        (_, _, _, _, None, Tab::DebugLogs) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Scroll | E: Jump to End | S: Save Logs | R: Refresh | Q: Quit",
-        (_, _, _, None, Tab::ServerInfo) =>
+        (_, _, _, _, None, Tab::ServerInfo) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Scroll | ENTER: Details | R: Refresh | Q: Quit",
-        (_, _, _, None, Tab::Tools) =>
+        (_, _, _, _, None, Tab::Tools) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Navigate | ENTER: Details | C: Call Tool | R: Refresh | Q: Quit",
-        (_, _, _, None, Tab::Prompts) =>
+        (_, _, _, _, None, Tab::Prompts) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Navigate | ENTER: Details | C: Get Prompt | R: Refresh | Q: Quit",
-        (_, _, _, None, Tab::Resources) =>
+        (_, _, _, _, None, Tab::Resources) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Navigate | ENTER: Details | C: Read Resource | R: Refresh | Q: Quit",
     };
 
@@ -479,6 +487,59 @@ fn render_help(f: &mut Frame, app: &App, area: Rect) {
         .alignment(Alignment::Center);
 
     f.render_widget(help, area);
+}
+
+/// Spinner frames (one per 100ms gives smooth rotation at ~10 fps).
+const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+fn render_tool_call_waiting(f: &mut Frame, app: &App) {
+    let area = f.area();
+    let popup_width = 44;
+    let popup_height = 5;
+    let popup_area = Rect {
+        x: area.width.saturating_sub(popup_width) / 2,
+        y: area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    f.render_widget(Clear, popup_area);
+
+    let tool_name = app.pending_tool_name.as_deref().unwrap_or("tool");
+    let frame_idx = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_millis() / 100) as usize)
+        .unwrap_or(0);
+    let spinner = SPINNER_FRAMES[frame_idx % SPINNER_FRAMES.len()];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Tool call in progress ")
+        .style(Style::default().bg(Color::Black));
+    f.render_widget(block, popup_area);
+
+    let inner = Rect {
+        x: popup_area.x + 2,
+        y: popup_area.y + 2,
+        width: popup_area.width.saturating_sub(4),
+        height: popup_area.height.saturating_sub(4),
+    };
+    let text = vec![Line::from(vec![
+        Span::styled(format!(" {} ", spinner), Style::default().fg(Color::Cyan)),
+        Span::raw("Calling "),
+        Span::styled(
+            tool_name,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("…"),
+    ])];
+    let paragraph = Paragraph::new(text)
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true });
+    f.render_widget(paragraph, inner);
 }
 
 fn render_tool_input_form(f: &mut Frame, app: &App) {

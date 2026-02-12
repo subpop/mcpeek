@@ -165,11 +165,13 @@ async fn run_tui_loop(
                             _ => {}
                         }
                     } else if app.tool_call_input_mode {
-                        // Handle tool call input mode
+                        // Handle tool call input mode (or waiting for response)
                         match key.code {
                             KeyCode::Esc => app.cancel_tool_call(),
                             KeyCode::Enter => {
-                                app.execute_tool_call(client.clone());
+                                if app.tool_call_pending_rx.is_none() {
+                                    app.execute_tool_call(client.clone());
+                                }
                             }
                             KeyCode::Tab => {
                                 if key.modifiers.contains(KeyModifiers::SHIFT) {
