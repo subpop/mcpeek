@@ -481,18 +481,18 @@ impl App {
         }
         let field_name = &self.input_fields[self.input_field_index].name;
 
-        if self.tool_call_input_mode {
+        if self.elicitation_input_mode {
+            self.elicitation_inputs
+                .entry(field_name.clone())
+                .or_default()
+                .push(c);
+        } else if self.tool_call_input_mode {
             self.tool_call_inputs
                 .entry(field_name.clone())
                 .or_default()
                 .push(c);
         } else if self.prompt_input_mode {
             self.prompt_inputs
-                .entry(field_name.clone())
-                .or_default()
-                .push(c);
-        } else if self.elicitation_input_mode {
-            self.elicitation_inputs
                 .entry(field_name.clone())
                 .or_default()
                 .push(c);
@@ -505,16 +505,16 @@ impl App {
         }
         let field_name = &self.input_fields[self.input_field_index].name;
 
-        if self.tool_call_input_mode {
+        if self.elicitation_input_mode {
+            if let Some(value) = self.elicitation_inputs.get_mut(field_name) {
+                value.pop();
+            }
+        } else if self.tool_call_input_mode {
             if let Some(value) = self.tool_call_inputs.get_mut(field_name) {
                 value.pop();
             }
         } else if self.prompt_input_mode {
             if let Some(value) = self.prompt_inputs.get_mut(field_name) {
-                value.pop();
-            }
-        } else if self.elicitation_input_mode {
-            if let Some(value) = self.elicitation_inputs.get_mut(field_name) {
                 value.pop();
             }
         }

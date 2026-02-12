@@ -123,16 +123,11 @@ async fn run_tui_loop(
         }
 
         // Poll for server-originated requests (e.g. elicitation/create)
-        if let Some(msg) = client.try_recv_server_message().await {
-            if let ResponseMessage::Notification(req) = msg {
-                if req.method == "elicitation/create" {
-                    let id = req
-                        .id
-                        .clone()
-                        .unwrap_or(serde_json::Value::Null);
-                    if let Err(e) = app.start_elicitation(id, req.params, &client).await {
-                        app.error_message = Some(format!("Elicitation error: {}", e));
-                    }
+        if let Some(ResponseMessage::Notification(req)) = client.try_recv_server_message().await {
+            if req.method == "elicitation/create" {
+                let id = req.id.clone().unwrap_or(serde_json::Value::Null);
+                if let Err(e) = app.start_elicitation(id, req.params, &client).await {
+                    app.error_message = Some(format!("Elicitation error: {}", e));
                 }
             }
         }
@@ -147,9 +142,6 @@ async fn run_tui_loop(
                         match key.code {
                             KeyCode::Esc => app.cancel_elicitation(&client).await,
                             KeyCode::Enter => app.execute_elicitation_accept(&client).await,
-                            KeyCode::Char('d') | KeyCode::Char('D') => {
-                                app.decline_elicitation(&client).await
-                            }
                             KeyCode::Tab => {
                                 if key.modifiers.contains(KeyModifiers::SHIFT) {
                                     app.previous_input_field();
@@ -161,7 +153,16 @@ async fn run_tui_loop(
                             KeyCode::Backspace => app.delete_current_input(),
                             KeyCode::Up => app.scroll_tool_input_up(),
                             KeyCode::Down => app.scroll_tool_input_down(),
-                            KeyCode::Char(c) => app.update_current_input(c),
+                            KeyCode::Char(c) => {
+                                // Ctrl+D = decline (so plain 'd'/'D' can be typed in fields)
+                                if (c == 'd' || c == 'D')
+                                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                                {
+                                    app.decline_elicitation(&client).await
+                                } else {
+                                    app.update_current_input(c)
+                                }
+                            }
                             _ => {}
                         }
                     } else if app.tool_call_input_mode {
