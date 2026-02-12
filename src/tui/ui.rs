@@ -452,7 +452,7 @@ fn render_help(f: &mut Frame, app: &App, area: Rect) {
         app.current_tab,
     ) {
         (_, _, _, true, _, _) =>
-            "TAB/Shift+TAB: Navigate Fields | ↑/↓: Scroll | Type: Enter Value | ENTER: Submit | ESC: Cancel | D: Decline",
+            "TAB/Shift+TAB: Navigate Fields | ↑/↓: Scroll | Type: Enter Value | ENTER: Submit | ESC: Cancel | Ctrl+D: Decline",
         (true, true, _, _, _, _) =>
             "Waiting for tool response… ESC: Cancel",
         (true, _, _, _, _, _) =>
@@ -838,7 +838,9 @@ fn render_elicitation_form(f: &mut Frame, app: &App) {
     if app.input_fields.is_empty() {
         lines.push(Line::from("No fields requested."));
         lines.push(Line::from(""));
-        lines.push(Line::from("Press ENTER to submit or ESC to cancel."));
+        lines.push(Line::from(
+            "Press ENTER to submit, Ctrl+D to decline, or ESC to cancel.",
+        ));
         let paragraph = Paragraph::new(lines)
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: true });
@@ -906,6 +908,12 @@ fn render_elicitation_form(f: &mut Frame, app: &App) {
                 lines.push(Line::from(""));
             }
         }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "ENTER = submit · Ctrl+D = decline · ESC = cancel",
+            Style::default().fg(Color::DarkGray),
+        )));
 
         let paragraph = Paragraph::new(lines)
             .wrap(Wrap { trim: false })
