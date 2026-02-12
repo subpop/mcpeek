@@ -204,7 +204,7 @@ impl McpClient {
 
     pub async fn initialize(&self) -> Result<InitializeResult> {
         let params = InitializeParams {
-            protocol_version: "2024-11-05".to_string(),
+            protocol_version: "2025-11-25".to_string(),
             capabilities: ClientCapabilities {
                 roots: None,
                 sampling: None,
