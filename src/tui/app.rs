@@ -5,6 +5,8 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -87,6 +89,8 @@ pub struct App {
     pub tool_call_input_mode: bool,
     pub tool_call_inputs: HashMap<String, String>,
     pub tool_call_result: Option<CallToolResult>,
+    /// When Some, a tool call is in flight; poll this to receive the result without blocking the TUI loop.
+    pub tool_call_pending_rx: Option<mpsc::Receiver<(String, Result<CallToolResult>)>>,
     pub input_field_index: usize,
     pub input_fields: Vec<InputField>,
     pub tool_input_scroll: usize,
@@ -96,6 +100,16 @@ pub struct App {
     pub prompt_result: Option<GetPromptResult>,
     // Resource read state
     pub resource_read_result: Option<Vec<ResourceContents>>,
+    // Elicitation state
+    pub elicitation_input_mode: bool,
+    pub pending_elicitation: Option<PendingElicitation>,
+    pub elicitation_inputs: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingElicitation {
+    pub id: Value,
+    pub message: String,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +145,7 @@ impl App {
             tool_call_input_mode: false,
             tool_call_inputs: HashMap::new(),
             tool_call_result: None,
+            tool_call_pending_rx: None,
             input_field_index: 0,
             input_fields: Vec::new(),
             tool_input_scroll: 0,
@@ -138,6 +153,9 @@ impl App {
             prompt_inputs: HashMap::new(),
             prompt_result: None,
             resource_read_result: None,
+            elicitation_input_mode: false,
+            pending_elicitation: None,
+            elicitation_inputs: HashMap::new(),
         }
     }
 
@@ -470,6 +488,11 @@ impl App {
                 .entry(field_name.clone())
                 .or_default()
                 .push(c);
+        } else if self.elicitation_input_mode {
+            self.elicitation_inputs
+                .entry(field_name.clone())
+                .or_default()
+                .push(c);
         }
     }
 
@@ -487,10 +510,15 @@ impl App {
             if let Some(value) = self.prompt_inputs.get_mut(field_name) {
                 value.pop();
             }
+        } else if self.elicitation_input_mode {
+            if let Some(value) = self.elicitation_inputs.get_mut(field_name) {
+                value.pop();
+            }
         }
     }
 
-    pub async fn execute_tool_call(&mut self, client: &McpClient) {
+    /// Starts the tool call in a background task; the TUI loop must poll `tool_call_pending_rx` and call `apply_pending_tool_result` when a result arrives.
+    pub fn execute_tool_call(&mut self, client: Arc<McpClient>) {
         if self.tools.is_empty() {
             return;
         }
@@ -559,25 +587,39 @@ impl App {
             }
         }
 
-        // Call the tool
+        // Run the tool call in a spawned task so the TUI loop can keep polling for elicitation.
         let tool_name = tool.name.clone();
-        match client
-            .call_tool(
-                &tool_name,
-                if arguments.is_empty() {
-                    None
-                } else {
-                    Some(arguments)
-                },
-            )
-            .await
-        {
-            Ok(result) => {
-                self.tool_call_result = Some(result.clone());
-                self.tool_call_input_mode = false;
+        let arguments_opt = if arguments.is_empty() {
+            None
+        } else {
+            Some(arguments)
+        };
+        let (tx, rx) = mpsc::channel(1);
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let result = client.call_tool(&tool_name, arguments_opt).await;
+            if let Err(payload) = tx.send((tool_name, result)).await {
+                let (name, res) = payload.0;
+                tracing::debug!(
+                    "tool call '{}' completed but result was dropped (receiver closed)",
+                    name
+                );
+                if let Err(e) = res {
+                    tracing::debug!("  tool had returned error: {}", e);
+                }
+            }
+        });
+        self.tool_call_pending_rx = Some(rx);
+    }
 
-                // Show result in detail view
-                let detail = format_tool_result(&tool_name, &result);
+    /// Apply a tool call result received from the pending channel (called from the TUI loop).
+    pub fn apply_pending_tool_result(&mut self, tool_name: String, result: Result<CallToolResult>) {
+        self.tool_call_pending_rx = None;
+        match result {
+            Ok(res) => {
+                self.tool_call_result = Some(res.clone());
+                self.tool_call_input_mode = false;
+                let detail = format_tool_result(&tool_name, &res);
                 self.detail_view = Some(detail);
             }
             Err(e) => {
@@ -587,6 +629,7 @@ impl App {
     }
 
     pub fn cancel_tool_call(&mut self) {
+        self.tool_call_pending_rx = None; // drop receiver; in-flight call result will be ignored
         self.tool_call_input_mode = false;
         self.tool_call_inputs.clear();
         self.input_fields.clear();
@@ -698,6 +741,181 @@ impl App {
         self.input_fields.clear();
         self.input_field_index = 0;
         self.tool_input_scroll = 0;
+    }
+
+    /// Start or replace an elicitation form from a server elicitation/create request.
+    pub async fn start_elicitation(
+        &mut self,
+        id: Value,
+        params: Option<Value>,
+        client: &McpClient,
+    ) -> Result<()> {
+        // If already in elicitation mode, send cancel to the previous request
+        if self.elicitation_input_mode {
+            if let Some(pending) = self.pending_elicitation.take() {
+                let response = JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: pending.id,
+                    result: Some(serde_json::json!({ "action": "cancel" })),
+                    error: None,
+                };
+                let _ = client.send_response(response).await;
+            }
+            self.elicitation_input_mode = false;
+            self.elicitation_inputs.clear();
+            self.input_fields.clear();
+        }
+
+        let params_value = params.ok_or_else(|| anyhow::anyhow!("Elicitation params missing"))?;
+        let params: ElicitationCreateParams = serde_json::from_value(params_value)
+            .map_err(|e| anyhow::anyhow!("Invalid elicitation params: {}", e))?;
+
+        let mode = params.mode.as_deref().unwrap_or("form");
+        if mode == "url" {
+            self.error_message = Some("URL mode elicitation is not supported".to_string());
+            let response = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id,
+                result: Some(serde_json::json!({ "action": "cancel" })),
+                error: None,
+            };
+            client.send_response(response).await?;
+            return Ok(());
+        }
+
+        self.input_fields = params
+            .requested_schema
+            .as_ref()
+            .map(parse_input_schema)
+            .unwrap_or_default();
+        self.elicitation_inputs.clear();
+        self.pending_elicitation = Some(PendingElicitation {
+            id: id.clone(),
+            message: params.message,
+        });
+        self.input_field_index = 0;
+        self.tool_input_scroll = 0;
+        self.elicitation_input_mode = true;
+        self.tool_call_input_mode = false;
+        self.tool_call_inputs.clear();
+        Ok(())
+    }
+
+    pub async fn execute_elicitation_accept(&mut self, client: &McpClient) {
+        let pending = match self.pending_elicitation.as_ref() {
+            Some(p) => p.clone(),
+            None => return,
+        };
+
+        for field in &self.input_fields {
+            if field.required {
+                let value = self
+                    .elicitation_inputs
+                    .get(&field.name)
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if value.is_empty() {
+                    self.error_message = Some(format!("Required field '{}' is empty", field.name));
+                    return;
+                }
+            }
+        }
+
+        let mut content = serde_json::Map::new();
+        for field in &self.input_fields {
+            if let Some(value_str) = self.elicitation_inputs.get(&field.name) {
+                let value_str = value_str.trim();
+                if !value_str.is_empty() {
+                    let json_value = match field.field_type.as_str() {
+                        "number" | "integer" => {
+                            if let Ok(num) = value_str.parse::<i64>() {
+                                Value::Number(num.into())
+                            } else if let Ok(num) = value_str.parse::<f64>() {
+                                Value::Number(
+                                    serde_json::Number::from_f64(num).unwrap_or_else(|| 0.into()),
+                                )
+                            } else {
+                                self.error_message =
+                                    Some(format!("'{}' must be a number", field.name));
+                                return;
+                            }
+                        }
+                        "boolean" => match value_str.to_lowercase().as_str() {
+                            "true" | "yes" | "1" => Value::Bool(true),
+                            "false" | "no" | "0" => Value::Bool(false),
+                            _ => {
+                                self.error_message =
+                                    Some(format!("'{}' must be true or false", field.name));
+                                return;
+                            }
+                        },
+                        "array" | "object" => match serde_json::from_str(value_str) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                self.error_message =
+                                    Some(format!("'{}' must be valid JSON", field.name));
+                                return;
+                            }
+                        },
+                        _ => Value::String(value_str.to_string()),
+                    };
+                    content.insert(field.name.clone(), json_value);
+                }
+            }
+        }
+
+        let result_value = serde_json::json!({
+            "action": "accept",
+            "content": content
+        });
+        let response = JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: pending.id,
+            result: Some(result_value),
+            error: None,
+        };
+
+        match client.send_response(response).await {
+            Ok(()) => {
+                self.elicitation_input_mode = false;
+                self.pending_elicitation = None;
+                self.elicitation_inputs.clear();
+                self.input_fields.clear();
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Failed to send elicitation response: {}", e));
+            }
+        }
+    }
+
+    pub async fn cancel_elicitation(&mut self, client: &McpClient) {
+        if let Some(pending) = self.pending_elicitation.take() {
+            let response = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: pending.id,
+                result: Some(serde_json::json!({ "action": "cancel" })),
+                error: None,
+            };
+            let _ = client.send_response(response).await;
+        }
+        self.elicitation_input_mode = false;
+        self.elicitation_inputs.clear();
+        self.input_fields.clear();
+    }
+
+    pub async fn decline_elicitation(&mut self, client: &McpClient) {
+        if let Some(pending) = self.pending_elicitation.take() {
+            let response = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: pending.id,
+                result: Some(serde_json::json!({ "action": "decline" })),
+                error: None,
+            };
+            let _ = client.send_response(response).await;
+        }
+        self.elicitation_input_mode = false;
+        self.elicitation_inputs.clear();
+        self.input_fields.clear();
     }
 
     pub async fn read_resource(&mut self, client: &McpClient) {

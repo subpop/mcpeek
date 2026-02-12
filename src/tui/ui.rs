@@ -36,6 +36,11 @@ pub fn render_ui(f: &mut Frame, app: &App) {
     if app.prompt_input_mode {
         render_prompt_input_form(f, app);
     }
+
+    // Render elicitation form  as overlay
+    if app.elicitation_input_mode {
+        render_elicitation_form(f, app);
+    }
 }
 
 fn render_tabs(f: &mut Frame, app: &App, area: Rect) {
@@ -433,30 +438,38 @@ fn render_debug_logs(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_help(f: &mut Frame, app: &App, area: Rect) {
-    let help_text = match (app.tool_call_input_mode, app.prompt_input_mode, &app.detail_view, app.current_tab) {
-        (true, _, _, _) =>
+    let help_text = match (
+        app.tool_call_input_mode,
+        app.prompt_input_mode,
+        app.elicitation_input_mode,
+        &app.detail_view,
+        app.current_tab,
+    ) {
+        (_, _, true, _, _) =>
+            "TAB/Shift+TAB: Navigate Fields | ↑/↓: Scroll | Type: Enter Value | ENTER: Submit | ESC: Cancel | D: Decline",
+        (true, _, _, _, _) =>
             "TAB/Shift+TAB: Navigate Fields | ↑/↓: Scroll | Type: Enter Value | ENTER: Execute | ESC: Cancel",
-        (_, true, _, _) =>
+        (_, true, _, _, _) =>
             "TAB/Shift+TAB: Navigate Fields | ↑/↓: Scroll | Type: Enter Value | ENTER: Get Prompt | ESC: Cancel",
-        (_, _, Some(_), Tab::Tools) =>
+        (_, _, _, Some(_), Tab::Tools) =>
             "↑/↓: Scroll | C: Call Tool | ESC: Close | Q: Quit",
-        (_, _, Some(_), Tab::Prompts) =>
+        (_, _, _, Some(_), Tab::Prompts) =>
             "↑/↓: Scroll | C: Get Prompt | ESC: Close | Q: Quit",
-        (_, _, Some(_), Tab::Resources) =>
+        (_, _, _, Some(_), Tab::Resources) =>
             "↑/↓: Scroll | C: Read Resource | ESC: Close | Q: Quit",
-        (_, _, Some(_), _) =>
+        (_, _, _, Some(_), _) =>
             "↑/↓: Scroll | ESC: Close | Q: Quit",
-        (_, _, None, Tab::ServerLogs) =>
+        (_, _, _, None, Tab::ServerLogs) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Scroll | E: Jump to End | S: Save Logs | R: Refresh | Q: Quit",
-        (_, _, None, Tab::DebugLogs) =>
+        (_, _, _, None, Tab::DebugLogs) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Scroll | E: Jump to End | S: Save Logs | R: Refresh | Q: Quit",
-        (_, _, None, Tab::ServerInfo) =>
+        (_, _, _, None, Tab::ServerInfo) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Scroll | ENTER: Details | R: Refresh | Q: Quit",
-        (_, _, None, Tab::Tools) =>
+        (_, _, _, None, Tab::Tools) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Navigate | ENTER: Details | C: Call Tool | R: Refresh | Q: Quit",
-        (_, _, None, Tab::Prompts) =>
+        (_, _, _, None, Tab::Prompts) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Navigate | ENTER: Details | C: Get Prompt | R: Refresh | Q: Quit",
-        (_, _, None, Tab::Resources) =>
+        (_, _, _, None, Tab::Resources) =>
             "TAB: Next Tab | ←/→: Switch Tabs | ↑/↓: Navigate | ENTER: Details | C: Read Resource | R: Refresh | Q: Quit",
     };
 
@@ -649,6 +662,131 @@ fn render_prompt_input_form(f: &mut Frame, app: &App) {
             let is_current = i == app.input_field_index;
             let value = app
                 .prompt_inputs
+                .get(&field.name)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+
+            let field_label = format!(
+                "{} ({}{})",
+                field.name,
+                field.field_type,
+                if field.required { ", required" } else { "" }
+            );
+
+            let label_style = if is_current {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            lines.push(Line::from(Span::styled(field_label, label_style)));
+
+            if let Some(desc) = &field.description {
+                lines.push(Line::from(Span::styled(
+                    format!("  {}", desc),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+
+            let value_style = if is_current {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+
+            let display_value = if is_current && value.is_empty() {
+                "_"
+            } else if value.is_empty() {
+                "(empty)"
+            } else {
+                value
+            };
+
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(display_value, value_style),
+                if is_current {
+                    Span::styled("█", Style::default().fg(Color::Green))
+                } else {
+                    Span::raw("")
+                },
+            ]));
+
+            if i < app.input_fields.len() - 1 {
+                lines.push(Line::from(""));
+            }
+        }
+
+        let paragraph = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((app.tool_input_scroll as u16, 0));
+
+        f.render_widget(paragraph, inner);
+    }
+}
+
+fn render_elicitation_form(f: &mut Frame, app: &App) {
+    let area = f.area();
+    let message_lines = app
+        .pending_elicitation
+        .as_ref()
+        .map(|p| p.message.lines().count())
+        .unwrap_or(0)
+        .max(1);
+    let popup_width = area.width.saturating_sub(10).min(80);
+    let popup_height = (message_lines as u16 + (app.input_fields.len() as u16 * 3) + 8)
+        .min(area.height.saturating_sub(4));
+
+    let popup_area = Rect {
+        x: (area.width.saturating_sub(popup_width)) / 2,
+        y: (area.height.saturating_sub(popup_height)) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    f.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title("Elicitation Request (from server)")
+        .style(Style::default().bg(Color::Black));
+    f.render_widget(block, popup_area);
+
+    let inner = Rect {
+        x: popup_area.x + 2,
+        y: popup_area.y + 2,
+        width: popup_area.width.saturating_sub(4),
+        height: popup_area.height.saturating_sub(4),
+    };
+
+    let mut lines = Vec::new();
+
+    if let Some(pending) = &app.pending_elicitation {
+        lines.push(Line::from(Span::styled(
+            &pending.message,
+            Style::default().fg(Color::White),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    if app.input_fields.is_empty() {
+        lines.push(Line::from("No fields requested."));
+        lines.push(Line::from(""));
+        lines.push(Line::from("Press ENTER to submit or ESC to cancel."));
+        let paragraph = Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true });
+        f.render_widget(paragraph, inner);
+    } else {
+        for (i, field) in app.input_fields.iter().enumerate() {
+            let is_current = i == app.input_field_index;
+            let value = app
+                .elicitation_inputs
                 .get(&field.name)
                 .map(|s| s.as_str())
                 .unwrap_or("");

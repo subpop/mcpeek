@@ -14,19 +14,17 @@ pub struct McpClient {
     child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<ChildStdin>>,
     request_id: AtomicI64,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // held to keep channel alive for read_loop
     response_tx: mpsc::UnboundedSender<ResponseMessage>,
-    #[allow(dead_code)]
     response_rx: Arc<Mutex<mpsc::UnboundedReceiver<ResponseMessage>>>,
     pending_requests: Arc<Mutex<HashMap<i64, oneshot::Sender<JsonRpcResponse>>>>,
     server_info: Arc<Mutex<Option<InitializeResult>>>,
     log_rx: Arc<Mutex<mpsc::UnboundedReceiver<String>>>,
 }
 
-enum ResponseMessage {
+pub enum ResponseMessage {
     #[allow(dead_code)]
     Response(JsonRpcResponse),
-    #[allow(dead_code)]
     Notification(JsonRpcRequest),
 }
 
@@ -97,7 +95,12 @@ impl McpClient {
 
                     debug!("Received: {}", trimmed);
 
-                    if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
+                    // Try JsonRpcRequest first: server-originated requests (e.g. elicitation/create)
+                    // have "method" and would incorrectly parse as JsonRpcResponse (extra fields
+                    // ignored), then be mistaken for a response to our pending request.
+                    if let Ok(request) = serde_json::from_str::<JsonRpcRequest>(trimmed) {
+                        let _ = response_tx.send(ResponseMessage::Notification(request));
+                    } else if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
                         if let Value::Number(id) = &response.id {
                             if let Some(id) = id.as_i64() {
                                 let mut pending = pending_requests.lock().await;
@@ -108,9 +111,6 @@ impl McpClient {
                             }
                         }
                         let _ = response_tx.send(ResponseMessage::Response(response));
-                    } else if let Ok(notification) = serde_json::from_str::<JsonRpcRequest>(trimmed)
-                    {
-                        let _ = response_tx.send(ResponseMessage::Notification(notification));
                     } else {
                         warn!("Failed to parse message: {}", trimmed);
                     }
@@ -208,6 +208,7 @@ impl McpClient {
             capabilities: ClientCapabilities {
                 roots: None,
                 sampling: None,
+                elicitation: Some(ElicitationCapability::default()),
             },
             client_info: Implementation {
                 name: env!("CARGO_PKG_NAME").to_string(),
@@ -291,6 +292,25 @@ impl McpClient {
         }
 
         logs
+    }
+
+    /// Non-blocking receive of server-originated requests or notifications (e.g. elicitation/create).
+    pub async fn try_recv_server_message(&self) -> Option<ResponseMessage> {
+        let mut rx = self.response_rx.lock().await;
+        rx.try_recv().ok()
+    }
+
+    /// Send a JSON-RPC response to the server (e.g. in reply to elicitation/create).
+    pub async fn send_response(&self, response: JsonRpcResponse) -> Result<()> {
+        let json = serde_json::to_string(&response)?;
+        debug!("Sending response: {}", json);
+
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(json.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+
+        Ok(())
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -387,6 +407,7 @@ mod tests {
             capabilities: ClientCapabilities {
                 roots: None,
                 sampling: None,
+                elicitation: None,
             },
             client_info: Implementation {
                 name: env!("CARGO_PKG_NAME").to_string(),
