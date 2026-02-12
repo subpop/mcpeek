@@ -12,9 +12,10 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use logging::{LogBuffer, LogBufferLayer};
-use mcp::McpClient;
+use mcp::{McpClient, ResponseMessage};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
+use std::sync::Arc;
 use tracing::Level;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -78,8 +79,9 @@ async fn run_tui(
         .await
         .context("Failed to initialize MCP client")?;
 
+    let client = Arc::new(client);
     let mut app = App::new(debug_mode);
-    let res = run_tui_loop(&mut terminal, &mut app, &client, log_buffer).await;
+    let res = run_tui_loop(&mut terminal, &mut app, client.clone(), log_buffer).await;
 
     disable_raw_mode()?;
     execute!(
@@ -97,29 +99,77 @@ async fn run_tui(
 async fn run_tui_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
-    client: &McpClient,
+    client: Arc<McpClient>,
     log_buffer: LogBuffer,
 ) -> Result<()> {
-    app.load_data(client).await?;
+    app.load_data(&client).await?;
 
     loop {
         // Update logs in the background
-        app.update_logs(client).await;
+        app.update_logs(&client).await;
 
         // Update debug logs from buffer
         app.update_debug_logs(log_buffer.get_all());
+
+        // Poll for tool call result (tool call runs in a spawned task so we can receive elicitation mid-call)
+        if let Some(rx) = app.tool_call_pending_rx.as_mut() {
+            match rx.try_recv() {
+                Ok((tool_name, result)) => app.apply_pending_tool_result(tool_name, result),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    app.tool_call_pending_rx = None;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll for server-originated requests (e.g. elicitation/create)
+        if let Some(msg) = client.try_recv_server_message().await {
+            if let ResponseMessage::Notification(req) = msg {
+                if req.method == "elicitation/create" {
+                    let id = req
+                        .id
+                        .clone()
+                        .unwrap_or(serde_json::Value::Null);
+                    if let Err(e) = app.start_elicitation(id, req.params, &client).await {
+                        app.error_message = Some(format!("Elicitation error: {}", e));
+                    }
+                }
+            }
+        }
 
         terminal.draw(|f| render_ui(f, app))?;
 
         if event::poll(std::time::Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
-                    if app.tool_call_input_mode {
+                    // Elicitation first: server may send it during tool/prompt form; user must respond
+                    if app.elicitation_input_mode {
+                        match key.code {
+                            KeyCode::Esc => app.cancel_elicitation(&client).await,
+                            KeyCode::Enter => app.execute_elicitation_accept(&client).await,
+                            KeyCode::Char('d') | KeyCode::Char('D') => {
+                                app.decline_elicitation(&client).await
+                            }
+                            KeyCode::Tab => {
+                                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.previous_input_field();
+                                } else {
+                                    app.next_input_field();
+                                }
+                            }
+                            KeyCode::BackTab => app.previous_input_field(),
+                            KeyCode::Backspace => app.delete_current_input(),
+                            KeyCode::Up => app.scroll_tool_input_up(),
+                            KeyCode::Down => app.scroll_tool_input_down(),
+                            KeyCode::Char(c) => app.update_current_input(c),
+                            _ => {}
+                        }
+                    } else if app.tool_call_input_mode {
                         // Handle tool call input mode
                         match key.code {
                             KeyCode::Esc => app.cancel_tool_call(),
                             KeyCode::Enter => {
-                                app.execute_tool_call(client).await;
+                                app.execute_tool_call(client.clone());
                             }
                             KeyCode::Tab => {
                                 if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -140,7 +190,7 @@ async fn run_tui_loop(
                         match key.code {
                             KeyCode::Esc => app.cancel_prompt_input(),
                             KeyCode::Enter => {
-                                app.execute_prompt_get(client).await;
+                                app.execute_prompt_get(&client).await;
                             }
                             KeyCode::Tab => {
                                 if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -163,7 +213,7 @@ async fn run_tui_loop(
                             KeyCode::Char('c') | KeyCode::Char('C') => match app.current_tab {
                                 tui::Tab::Tools => app.start_tool_call(),
                                 tui::Tab::Prompts => app.start_prompt_get(),
-                                tui::Tab::Resources => app.read_resource(client).await,
+                                tui::Tab::Resources => app.read_resource(&client).await,
                                 _ => {}
                             },
                             KeyCode::Down => app.next_item(),
@@ -178,24 +228,24 @@ async fn run_tui_loop(
                             KeyCode::Char('c') | KeyCode::Char('C') => match app.current_tab {
                                 tui::Tab::Tools => app.start_tool_call(),
                                 tui::Tab::Prompts => app.start_prompt_get(),
-                                tui::Tab::Resources => app.read_resource(client).await,
+                                tui::Tab::Resources => app.read_resource(&client).await,
                                 _ => {}
                             },
                             KeyCode::Tab => {
                                 app.current_tab = app.current_tab.next(app.debug_mode);
-                                app.load_data(client).await?;
+                                app.load_data(&client).await?;
                             }
                             KeyCode::BackTab => {
                                 app.current_tab = app.current_tab.previous(app.debug_mode);
-                                app.load_data(client).await?;
+                                app.load_data(&client).await?;
                             }
                             KeyCode::Left => {
                                 app.current_tab = app.current_tab.previous(app.debug_mode);
-                                app.load_data(client).await?;
+                                app.load_data(&client).await?;
                             }
                             KeyCode::Right => {
                                 app.current_tab = app.current_tab.next(app.debug_mode);
-                                app.load_data(client).await?;
+                                app.load_data(&client).await?;
                             }
                             KeyCode::Down => app.next_item(),
                             KeyCode::Up => app.previous_item(),
@@ -203,7 +253,7 @@ async fn run_tui_loop(
                             KeyCode::PageUp => app.page_up(),
                             KeyCode::Enter => app.show_detail(),
                             KeyCode::Char('r') | KeyCode::Char('R') => {
-                                app.load_data(client).await?;
+                                app.load_data(&client).await?;
                             }
                             KeyCode::Char('e') | KeyCode::Char('E') => {
                                 app.scroll_to_bottom();

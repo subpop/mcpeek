@@ -61,12 +61,33 @@ pub struct InitializeParams {
     pub client_info: Implementation,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ElicitationCapability {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roots: Option<RootsCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sampling: Option<HashMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<ElicitationCapability>,
+}
+
+/// Params for server-originated `elicitation/create` request (form mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElicitationCreateParams {
+    #[serde(default)]
+    pub mode: Option<String>,
+    pub message: String,
+    #[serde(rename = "requestedSchema")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(rename = "elicitationId")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elicitation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,6 +379,7 @@ mod tests {
             capabilities: ClientCapabilities {
                 roots: Some(RootsCapability { list_changed: true }),
                 sampling: None,
+                elicitation: None,
             },
             client_info: Implementation {
                 name: "test_client".to_string(),
@@ -381,6 +403,7 @@ mod tests {
             capabilities: ClientCapabilities {
                 roots: None,
                 sampling: None,
+                elicitation: None,
             },
             client_info: Implementation {
                 name: "test".to_string(),
@@ -641,6 +664,7 @@ mod tests {
             capabilities: ClientCapabilities {
                 roots: None,
                 sampling: None,
+                elicitation: None,
             },
             client_info: Implementation {
                 name: "test".to_string(),
