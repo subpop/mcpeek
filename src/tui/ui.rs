@@ -96,13 +96,16 @@ fn render_content(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    // When in elicitation form, show errors inside the form overlay instead of replacing content
     if let Some(error) = &app.error_message {
-        let error_widget = Paragraph::new(error.as_str())
-            .block(Block::default().borders(Borders::ALL).title("Error"))
-            .style(Style::default().fg(Color::Red))
-            .wrap(Wrap { trim: true });
-        f.render_widget(error_widget, area);
-        return;
+        if !app.elicitation_input_mode {
+            let error_widget = Paragraph::new(error.as_str())
+                .block(Block::default().borders(Borders::ALL).title("Error"))
+                .style(Style::default().fg(Color::Red))
+                .wrap(Wrap { trim: true });
+            f.render_widget(error_widget, area);
+            return;
+        }
     }
 
     match app.current_tab {
@@ -627,6 +630,16 @@ fn render_tool_input_form(f: &mut Frame, app: &App) {
                 )));
             }
 
+            if let Some(opts) = &field.enum_values {
+                if !opts.is_empty() {
+                    let hint = format!("  Allowed: {}", opts.join(", "));
+                    lines.push(Line::from(Span::styled(
+                        hint,
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            }
+
             let value_style = if is_current {
                 Style::default()
                     .fg(Color::Green)
@@ -798,9 +811,17 @@ fn render_elicitation_form(f: &mut Frame, app: &App) {
         .map(|p| p.message.lines().count())
         .unwrap_or(0)
         .max(1);
+    let error_lines = app
+        .error_message
+        .as_ref()
+        .map(|e| e.lines().count())
+        .unwrap_or(0);
     let popup_width = area.width.saturating_sub(10).min(80);
-    let popup_height = (message_lines as u16 + (app.input_fields.len() as u16 * 3) + 8)
-        .min(area.height.saturating_sub(4));
+    let popup_height = (message_lines as u16
+        + (error_lines as u16).saturating_add(2)
+        + (app.input_fields.len() as u16 * 3)
+        + 8)
+    .min(area.height.saturating_sub(4));
 
     let popup_area = Rect {
         x: (area.width.saturating_sub(popup_width)) / 2,
@@ -826,6 +847,20 @@ fn render_elicitation_form(f: &mut Frame, app: &App) {
     };
 
     let mut lines = Vec::new();
+
+    if let Some(error) = &app.error_message {
+        lines.push(Line::from(Span::styled(
+            "Error:",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+        for line in error.lines() {
+            lines.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(Color::Red),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
 
     if let Some(pending) = &app.pending_elicitation {
         lines.push(Line::from(Span::styled(
@@ -876,6 +911,16 @@ fn render_elicitation_form(f: &mut Frame, app: &App) {
                     format!("  {}", desc),
                     Style::default().fg(Color::Gray),
                 )));
+            }
+
+            if let Some(opts) = &field.enum_values {
+                if !opts.is_empty() {
+                    let hint = format!("  Allowed: {}", opts.join(", "));
+                    lines.push(Line::from(Span::styled(
+                        hint,
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
             }
 
             let value_style = if is_current {

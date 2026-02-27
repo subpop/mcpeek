@@ -120,6 +120,8 @@ pub struct InputField {
     pub field_type: String,
     pub required: bool,
     pub description: Option<String>,
+    /// Allowed values when the schema specifies "enum" (e.g. elicitation requestedSchema).
+    pub enum_values: Option<Vec<String>>,
 }
 
 impl App {
@@ -486,6 +488,7 @@ impl App {
                 .entry(field_name.clone())
                 .or_default()
                 .push(c);
+            self.error_message = None;
         } else if self.tool_call_input_mode {
             self.tool_call_inputs
                 .entry(field_name.clone())
@@ -509,6 +512,7 @@ impl App {
             if let Some(value) = self.elicitation_inputs.get_mut(field_name) {
                 value.pop();
             }
+            self.error_message = None;
         } else if self.tool_call_input_mode {
             if let Some(value) = self.tool_call_inputs.get_mut(field_name) {
                 value.pop();
@@ -668,6 +672,7 @@ impl App {
                     field_type: "string".to_string(),
                     required: arg.required.unwrap_or(false),
                     description: arg.description.clone(),
+                    enum_values: None,
                 })
                 .collect()
         } else {
@@ -830,6 +835,17 @@ impl App {
             if let Some(value_str) = self.elicitation_inputs.get(&field.name) {
                 let value_str = value_str.trim();
                 if !value_str.is_empty() {
+                    if let Some(allowed) = &field.enum_values {
+                        if !allowed.iter().any(|v| v == value_str) {
+                            self.error_message = Some(format!(
+                                "Invalid value for '{}': \"{}\" is not allowed. Choose one of: {}.",
+                                field.name,
+                                value_str,
+                                allowed.join(", ")
+                            ));
+                            return;
+                        }
+                    }
                     let json_value = match field.field_type.as_str() {
                         "number" | "integer" => {
                             if let Ok(num) = value_str.parse::<i64>() {
@@ -1014,11 +1030,23 @@ fn parse_input_schema(schema: &Value) -> Vec<InputField> {
 
             let required = required_fields.contains(name);
 
+            let enum_values = prop.get("enum").and_then(|e| e.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            .or_else(|| v.as_f64().map(|n| n.to_string()))
+                    })
+                    .collect::<Vec<String>>()
+            });
+
             fields.push(InputField {
                 name: name.clone(),
                 field_type,
                 required,
                 description,
+                enum_values,
             });
         }
     }
